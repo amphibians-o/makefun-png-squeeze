@@ -25,7 +25,7 @@ for (const id of readdirSync(I).sort()) {
   // Unfiltered data (filter 0 on every row) holds raw repeated rows, where
   // deeper match chains still find longer and nearer matches; filtered data
   // is short-match residuals, where the default chains already saturate.
-  const mine = deflateBest(data, choice === 0 ? { cheap: 320, deep: 3072 } : null);
+  const mine = deflateBest(data, choice === 0 ? { cheap: 40, deep: 384 } : null);
   // zlib level 9 as a safety net only where it is cheap and the custom
   // deflater's margin is thinnest (small data); on large data the custom
   // deflater's measured margin is wide and the extra seconds endanger the

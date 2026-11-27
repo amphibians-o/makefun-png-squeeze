@@ -133,12 +133,12 @@ function canonicalCodes(lengths) {
 // ---- LZ77 match finding (hash chains) -------------------------------------
 const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
-const CHEAP_CHAIN = 256;    // cheap pass: walk at most this many candidates
-const DEEP_CHAIN = 1024;    // deep pass: walk at most this many candidates
+const CHEAP_CHAIN = 32;    // cheap pass: walk at most this many candidates
+const DEEP_CHAIN = 128;    // deep pass: walk at most this many candidates
 const DEEP_BELOW = 33;      // deep pass where the cheap match is at most 32
                             // (32 is the cheap pass's cap, so capped positions
                             // get a deep search too)
-const ADAPT_LIMIT = 1024;   // once a >=32 match is found, cap the deep walk here
+const ADAPT_LIMIT = 128;   // once a >=32 match is found, cap the deep walk here
 const WINDOW = 32768;
 const MIN_MATCH = 3;
 const MAX_MATCH = 258;
