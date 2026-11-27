@@ -151,11 +151,17 @@ export function filterRow(type, cur, prev, bpp, out) {
   } else if (type === 3) {
     for (let i = 0; i < n; i++) out[i] = cur[i] - (((i >= bpp ? cur[i - bpp] : 0) + (prev === null ? 0 : prev[i])) >> 1);
   } else {
+    // paeth() inlined: the same integer arithmetic, without a call per
+    // byte (this loop runs over every byte of every type-4 trial row).
     for (let i = 0; i < n; i++) {
       const a = i >= bpp ? cur[i - bpp] : 0;
       const b = prev === null ? 0 : prev[i];
       const c = prev !== null && i >= bpp ? prev[i - bpp] : 0;
-      out[i] = cur[i] - paeth(a, b, c);
+      const p = a + b - c;
+      const pa = Math.abs(p - a);
+      const pb = Math.abs(p - b);
+      const pc = Math.abs(p - c);
+      out[i] = cur[i] - (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
     }
   }
 }

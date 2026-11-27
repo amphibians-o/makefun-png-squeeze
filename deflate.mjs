@@ -147,135 +147,261 @@ function hash3(d, i) {
   return (((d[i] << 10) ^ (d[i + 1] << 5) ^ d[i + 2]) & (HASH_SIZE - 1));
 }
 
-// Walk one hash chain for position i, appending the match frontier to
-// `out`: pairs (len, dist) with len strictly increasing and dist strictly
-// increasing, where each pair is the longest match seen up to that distance
-// (candidates are visited nearest first). For any target length, the
-// cheapest distance achieving it is the first pair whose len covers it.
-// `limit` is the window floor, `maxChain` the walk cap, `breakAt` the "good
-// enough" length that ends the walk early. The hash alone does not
-// guarantee even the first bytes (15-bit hashes collide), so a candidate is
-// only accepted after a full compare from 0; the byte at offset `best` is a
-// cheap pre-filter. Returns the number of pairs appended.
-function searchChain(data, head, prev, i, maxChain, breakAt, adaptLimit, out) {
-  const n = data.length;
-  const maxLen = Math.min(MAX_MATCH, n - i);
-  const limit = i - WINDOW;
-  let best = 0;
-  let pairs = 0;
-  let cand = head[hash3(data, i)];
-  let chain = 0;
-  let chainLimit = maxChain;
-  while (cand >= limit && cand >= 0 && chain < chainLimit) {
-    if (best < maxLen && (best < MIN_MATCH || data[cand + best] === data[i + best])) {
-      let len = 0;
-      while (len < maxLen && data[cand + len] === data[i + len]) len++;
-      if (len > best) {
-        best = len;
-        if (len >= MIN_MATCH) { out.push(len, i - cand); pairs++; }
-        if (len >= breakAt || len >= maxLen) break;
-        if (adaptLimit && len >= 32) chainLimit = adaptLimit;
-      }
-    }
-    cand = prev[cand];
-    chain++;
+// The exact length of the match between data[a..] and data[b..], capped at
+// maxLen: the same value a byte-at-a-time compare returns (the first
+// mismatch position), found faster by rejecting on the first two bytes
+// when they already differ and otherwise stepping four bytes at a time
+// through composed words, finishing bytewise inside the first word that
+// differs (or the tail shorter than four bytes). Callers guarantee
+// maxLen >= 3, so the first two bytes are always in range.
+function matchLen(d, a, b, maxLen) {
+  if (d[a] !== d[b]) return 0;
+  if (d[a + 1] !== d[b + 1]) return 1;
+  let len = 0;
+  while (len + 4 <= maxLen) {
+    const wa = d[a + len] | (d[a + len + 1] << 8) | (d[a + len + 2] << 16) | (d[a + len + 3] << 24);
+    const wb = d[b + len] | (d[b + len + 1] << 8) | (d[b + len + 2] << 16) | (d[b + len + 3] << 24);
+    if (wa !== wb) break;
+    len += 4;
   }
-  return pairs;
+  while (len < maxLen && d[a + len] === d[b + len]) len++;
+  return len;
 }
+
+// The chain walk itself is written inline in findMatches below (the two
+// tiers as two phases of one loop over local state), where the profile
+// showed a separate walk function and its per-call state object costing
+// real time. Its proof obligations are stated there.
 
 // For every position, its match frontier: `subs` holds all pairs flat, and
 // position i's pairs are subs[subStart[i] .. subStart[i]+2*subCount[i]].
-// mlen/mdist hold the longest match. Two tiers: a cheap pass (chain 256,
-// break at 32) everywhere, then a deep pass (chain 2048, break at max
-// length, adaptive cap) only where the cheap match is short — that is where
+// mlen/mdist hold the longest match. Two tiers, as the original ran them
+// in two passes over rebuilt chains: a cheap walk (chain 256, break at
+// 32) everywhere, then a deep walk (chain 2048, break at max length,
+// adaptive cap) only where the cheap match is short — that is where
 // far-away long matches are hiding, and where the deep walk is worth its
-// time. The deep walk re-visits the near candidates, so its frontier
-// replaces the cheap one where it runs.
+// time.
+//
+// The deep tier here CONTINUES the cheap walk from its end state instead
+// of re-walking the rebuilt chain from the head. That is the same
+// frontier, not an approximation: both tiers visit one chain in one
+// order with one running best, the cheap tier's pairs are exactly the
+// deep walk's first pairs (its earlier stop — the break at 32, its
+// smaller cap, chain exhaustion — is the only difference), and the
+// continuation starts from the next unvisited candidate with the deep
+// walk's own limit (the adaptive cap when a match of 32 or more is
+// already in hand, as the deep walk's limit would already have been cut
+// by it). The original's deep pass then replaced the cheap frontier
+// whenever its best was at least the cheap best, which a continued walk
+// always satisfies, so writing the continued frontier into the same flat
+// array gives the identical pairs. (subs2/subStart2 remain in the result
+// for the consumers that select on a negative subStart; no position is
+// negative any more.)
 function findMatches(data, cheapChain = CHEAP_CHAIN, deepChain = DEEP_CHAIN) {
   const n = data.length;
-  const head = new Int32Array(HASH_SIZE).fill(-1);
-  const prev = new Int32Array(n).fill(-1);
   const mlen = new Uint16Array(n);
   const mdist = new Int32Array(n);
   const subStart = new Int32Array(n);
   const subCount = new Uint16Array(n);
-  let subs = [];
-  const scratch = [];
-  for (let i = 0; i + MIN_MATCH <= n; i++) {
+  // The chains laid out by counting sort: each position's hash is
+  // computed once, and `flat` holds every position grouped by hash, in
+  // increasing order inside its group at [off[h], off[h+1]). When
+  // position i is processed, the first inserted[h] entries of its group
+  // are exactly the earlier positions of its hash, so walking the group
+  // downwards from there visits the same candidates in the same
+  // nearest-first order as the original's head/prev linked chains did —
+  // with sequential typed-array reads instead of pointer chasing.
+  const npos = Math.max(0, n - MIN_MATCH + 1);
+  const hashes = new Uint16Array(npos);
+  const off = new Int32Array(HASH_SIZE + 1);
+  for (let i = 0; i < npos; i++) {
     const h = hash3(data, i);
-    scratch.length = 0;
-    const pairs = searchChain(data, head, prev, i, cheapChain, 32, 0, scratch);
-    if (pairs > 0) {
-      subStart[i] = subs.length;
-      subCount[i] = pairs;
-      for (let k = 0; k < scratch.length; k++) subs.push(scratch[k]);
-      mlen[i] = scratch[scratch.length - 2];
-      mdist[i] = scratch[scratch.length - 1];
-    }
-    prev[i] = head[h];
-    head[h] = i;
+    hashes[i] = h;
+    off[h + 1]++;
   }
-  // Deep pass: rebuild the chains incrementally (so only earlier positions
-  // are candidates) and search again where the cheap match is short. The
-  // rebuilt frontiers go into a second flat array; positions the deep pass
-  // improves switch to it (flagged by a negative subStart).
-  head.fill(-1);
-  prev.fill(-1);
-  let subs2 = [];
-  const subStart2 = new Int32Array(n);
-  for (let i = 0; i + MIN_MATCH <= n; i++) {
-    const h = hash3(data, i);
-    if (mlen[i] < DEEP_BELOW) {
-      scratch.length = 0;
-      const pairs = searchChain(data, head, prev, i, deepChain, MAX_MATCH, ADAPT_LIMIT, scratch);
-      if (pairs > 0 && scratch[scratch.length - 2] >= mlen[i]) {
-        subStart2[i] = subs2.length;
-        subCount[i] = pairs;
-        subStart[i] = -1; // marker: read from subs2 via subStart2
-        for (let k = 0; k < scratch.length; k++) subs2.push(scratch[k]);
-        mlen[i] = scratch[scratch.length - 2];
-        mdist[i] = scratch[scratch.length - 1];
+  for (let h = 0; h < HASH_SIZE; h++) off[h + 1] += off[h];
+  const flat = new Int32Array(npos);
+  {
+    const fill = Int32Array.from(off.subarray(0, HASH_SIZE));
+    for (let i = 0; i < npos; i++) flat[fill[hashes[i]]++] = i;
+  }
+  const inserted = new Int32Array(HASH_SIZE);
+  // The signature words of every position, by flat index: words[w][m]
+  // holds the four bytes at flat[m] + 4w composed into one word (a byte
+  // past the data's end composing as 0, the same rule position i's own
+  // words are composed by in the walk loop). A walk whose best is at
+  // least 4w+3 can reject a candidate on word w alone — a difference
+  // anywhere in it caps the match at 4w+3 <= best — reading the words
+  // sequentially by flat index instead of reaching into the data at each
+  // candidate.
+  const words = [new Int32Array(npos), new Int32Array(npos), new Int32Array(npos), new Int32Array(npos)];
+  {
+    const [w0, w1, w2, w3] = words;
+    for (let m = 0; m < npos; m++) {
+      const p = flat[m];
+      w0[m] = data[p] | (data[p + 1] << 8) | (data[p + 2] << 16) | (data[p + 3] << 24);
+      w1[m] = data[p + 4] | (data[p + 5] << 8) | (data[p + 6] << 16) | (data[p + 7] << 24);
+      w2[m] = data[p + 8] | (data[p + 9] << 8) | (data[p + 10] << 16) | (data[p + 11] << 24);
+      w3[m] = data[p + 12] | (data[p + 13] << 8) | (data[p + 14] << 16) | (data[p + 15] << 24);
+    }
+  }
+  // The frontiers are written straight into a growable Int32Array (a
+  // frontier holds at most 256 pairs: its lens strictly increase inside
+  // 3..258), where the original accumulated them in plain arrays and
+  // converted at the end; the layout and contents are the same.
+  let subs = new Int32Array(Math.max(1024, n * 2));
+  let nsubs = 0;
+  const [w0, w1, w2, w3] = words;
+  for (let i = 0; i < npos; i++) {
+    const h = hashes[i];
+    const base = off[h];
+    if (nsubs + 512 > subs.length) {
+      const next = new Int32Array(subs.length * 2);
+      next.set(subs.subarray(0, nsubs));
+      subs = next;
+    }
+    // The two walk tiers as two phases over shared local state. Phase 1
+    // is the cheap walk (cap cheapChain, stop at a 32 match); phase 2,
+    // run only when the cheap best is short and no maximum-length match
+    // ended phase 1, CONTINUES the same walk from its end state under
+    // the deep caps — the same frontier one deep walk over the chain
+    // would produce, as the header comment proves. The hash alone does
+    // not guarantee even the first bytes (15-bit hashes collide), so a
+    // candidate is only accepted after the exact compare; before it,
+    // two rejections, each of which provably caps the candidate's match
+    // at the running best: the signature words (word w differing
+    // anywhere caps it at 4w+3, so word w may reject while
+    // best >= 4w+3) and the byte at offset best. Every visited
+    // candidate counts against the running cap, rejections included,
+    // exactly as the original's walk counted them.
+    const maxLen = Math.min(MAX_MATCH, n - i);
+    const limit = i - WINDOW;
+    const i0 = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24);
+    const i1 = data[i + 4] | (data[i + 5] << 8) | (data[i + 6] << 16) | (data[i + 7] << 24);
+    const i2 = data[i + 8] | (data[i + 9] << 8) | (data[i + 10] << 16) | (data[i + 11] << 24);
+    const i3 = data[i + 12] | (data[i + 13] << 8) | (data[i + 14] << 16) | (data[i + 15] << 24);
+    let best = 0;
+    let k = base + inserted[h] - 1;
+    let chain = 0;
+    let chainLimit = cheapChain;
+    let breakAt = 32;
+    let adaptLimit = 0;
+    let done = false;
+    let pairs = 0;
+    let ib = data[i];
+    for (let phase = 0; phase < 2; phase++) {
+      while (k >= base && chain < chainLimit) {
+        const cand = flat[k];
+        if (cand < limit) { k = base - 1; break; }
+        if (best >= MIN_MATCH &&
+            (w0[k] !== i0 ||
+             (best >= 7 && w1[k] !== i1) ||
+             (best >= 11 && w2[k] !== i2) ||
+             (best >= 15 && w3[k] !== i3) ||
+             data[cand + best] !== ib)) {
+          k--;
+          chain++;
+          continue;
+        }
+        const len = matchLen(data, cand, i, maxLen);
+        if (len > best) {
+          best = len;
+          if (len >= MIN_MATCH) {
+            ib = data[i + best];
+            subs[nsubs++] = len;
+            subs[nsubs++] = i - cand;
+            pairs++;
+          }
+          if (len >= breakAt || len >= maxLen) {
+            if (len >= maxLen) done = true;
+            k--;
+            chain++;
+            break;
+          }
+          if (adaptLimit && len >= 32) chainLimit = adaptLimit;
+        }
+        k--;
+        chain++;
+      }
+      if (phase === 0) {
+        if (best >= DEEP_BELOW || done) break;
+        breakAt = MAX_MATCH;
+        adaptLimit = ADAPT_LIMIT;
+        chainLimit = best >= 32 ? ADAPT_LIMIT : deepChain;
       }
     }
-    prev[i] = head[h];
-    head[h] = i;
+    if (pairs > 0) {
+      subStart[i] = nsubs - pairs * 2;
+      subCount[i] = pairs;
+      mlen[i] = subs[nsubs - 2];
+      mdist[i] = subs[nsubs - 1];
+    }
+    inserted[h]++;
   }
-  subs = Int32Array.from(subs);
-  subs2 = Int32Array.from(subs2);
-  return { mlen, mdist, subs, subs2, subStart, subStart2, subCount };
+  return {
+    mlen, mdist,
+    subs: subs.subarray(0, nsubs), subs2: new Int32Array(0),
+    subStart, subStart2: new Int32Array(n), subCount,
+  };
 }
 
 // ---- Optimal parse (dynamic programming) ----------------------------------
+// The DP's work buffers, reused across calls (a parse is not reentrant and
+// nothing in its result references them: the returned ops are fresh arrays
+// and totalCost a number). Every cell a call reads is one it wrote earlier
+// in the same call, so reuse cannot change a result. Costs are integers
+// (code lengths and extra-bit counts), far inside Int32 range for a
+// block, so the DP runs on Int32Arrays where the original used Float64:
+// every sum and comparison is the same integer either way.
+let _cost = new Int32Array(0);
+let _choiceLen = new Int32Array(0);
+let _choiceDist = new Int32Array(0);
+const COST_INF = 1 << 29;
+
 function optimalParse(data, start, end, M, litLen, distLen) {
   const n = end - start;
-  const cost = new Float64Array(n + 1);
-  const choiceLen = new Int32Array(n);
-  const choiceDist = new Int32Array(n);
-  const INF = Infinity;
+  if (_cost.length < n + 1) {
+    _cost = new Int32Array(n + 1);
+    _choiceLen = new Int32Array(n);
+    _choiceDist = new Int32Array(n);
+  }
+  const cost = _cost;
+  const choiceLen = _choiceLen;
+  const choiceDist = _choiceDist;
+  const INF = COST_INF;
   for (let i = 0; i <= n; i++) cost[i] = INF;
   cost[n] = 0;
-  const litCost = new Float64Array(286);
+  const litCost = new Int32Array(286);
   for (let s = 0; s < 286; s++) litCost[s] = litLen[s] === 0 ? INF : litLen[s];
-  const distCost = new Float64Array(30);
+  const distCost = new Int32Array(30);
   for (let s = 0; s < 30; s++) distCost[s] = distLen[s] === 0 ? INF : distLen[s];
-  const lenCost = new Float64Array(29);
+  const lenCost = new Int32Array(29);
   for (let s = 0; s < 29; s++) lenCost[s] = litCost[257 + s] === INF ? INF : litCost[257 + s] + LEN_EXTRA[s];
   // Distance cost (symbol + extra bits) per distance symbol, precomputed.
-  const dcOf = new Float64Array(30);
+  const dcOf = new Int32Array(30);
   for (let s = 0; s < 30; s++) dcOf[s] = distCost[s] === INF ? INF : distCost[s] + DIST_EXTRA[s];
+  const subCount = M.subCount;
+  const subStart = M.subStart;
+  const subStart2 = M.subStart2;
+  const subs = M.subs;
+  const subs2 = M.subs2;
+  // Per length symbol: the longest length it can stand for (its range's
+  // top, 258 for the last), precomputed so the pair loop is one compare.
+  const capTop = new Int32Array(29);
+  for (let s = 0; s < 29; s++) capTop[s] = s === 28 ? 258 : LEN_BASE[s + 1] - 1;
   for (let i = n - 1; i >= 0; i--) {
     const pos = start + i;
     let best = cost[i + 1] + litCost[data[pos]];
     let bl = 0;
     let bd = 0;
-    const cnt = M.subCount[pos];
+    const cnt = subCount[pos];
     if (cnt > 0) {
       // Frontier pairs (len, dist): lengths up to pair j's len may use pair
       // j's dist; lengths a nearer pair already covers are dominated, so
       // pair j's symbol loop starts at the symbol holding prevLen.
-      const st = M.subStart[pos];
-      const a = st >= 0 ? M.subs : M.subs2;
-      let o = st >= 0 ? st : M.subStart2[pos];
+      const st = subStart[pos];
+      const a = st >= 0 ? subs : subs2;
+      let o = st >= 0 ? st : subStart2[pos];
       const oEnd = o + cnt * 2;
       let prevLen = 0;
       for (; o < oEnd; o += 2) {
@@ -283,12 +409,11 @@ function optimalParse(data, start, end, M, litLen, distLen) {
         const d = a[o + 1];
         const dc = dcOf[DIST_SYM[d]];
         if (dc < INF) {
-          const s0 = prevLen >= MIN_MATCH ? LEN_SYM[prevLen] : 0;
-          for (let s = s0; s < 29; s++) {
-            const base = LEN_BASE[s];
-            if (base > L) break;
+          const s0 = LEN_SYM[Math.max(prevLen + 1, MIN_MATCH)];
+          const sEnd = LEN_SYM[L] + 1;
+          for (let s = s0; s < sEnd; s++) {
             if (lenCost[s] === INF) continue;
-            const top = s === 28 ? 258 : Math.min(L, LEN_BASE[s + 1] - 1);
+            const top = L < capTop[s] ? L : capTop[s];
             if (top <= prevLen) continue;
             const c = cost[i + top] + lenCost[s] + dc;
             if (c < best) { best = c; bl = top; bd = d; }
@@ -318,10 +443,10 @@ function optimalParse(data, start, end, M, litLen, distLen) {
       opsSym.push(b); opsExtra.push(0); opsExtraBits.push(0); opsDist.push(0); opsDistExtra.push(0);
       i++;
     } else {
-      const s = lenSymbol(bl);
+      const s = LEN_SYM[bl];
       litFreq[257 + s]++;
       const d = choiceDist[i];
-      const ds = distSymbol(d);
+      const ds = DIST_SYM[d];
       distFreq[ds]++;
       opsSym.push(257 + s);
       opsExtra.push(bl - LEN_BASE[s]); opsExtraBits.push(LEN_EXTRA[s]);
@@ -438,14 +563,20 @@ function encodeBlock(bw, last, data, start, end, M, initLit, initDist) {
     write(w);
     return w.finish().length;
   };
+  // The byte and distance-symbol sets a block holds do not depend on the
+  // parse iteration, so they are gathered once here; the original
+  // re-gathered them inside ensurePresent/ensureDistPresent on every
+  // iteration and floored the same frequencies with them.
+  const byteSeen = bytesSeen(data, start, end);
+  const distSeen = distSymbolsSeen(M, start, end);
   let litL = initLit;
   let distL = initDist;
   let best = null;
   let stale = 0;
   for (let iter = 0; iter < 4; iter++) {
     const p = optimalParse(data, start, end, M, litL, distL);
-    const ll = codeLengths(ensurePresent(p.litFreq, data, start, end), 15);
-    const dl = codeLengths(ensureDistPresent(p.distFreq, M, start, end), 15);
+    const ll = codeLengths(floorSeen(p.litFreq, byteSeen), 15);
+    const dl = codeLengths(floorSeen(p.distFreq, distSeen), 15);
     const size = scratch((w) => writeDynamicBlock(w, last, ll, dl, p));
     if (best === null || size < best.size) { best = { size, p, ll, dl, fixed: false }; stale = 0; }
     else if (++stale >= 1 && iter >= 1) break;
@@ -462,20 +593,15 @@ function encodeBlock(bw, last, data, start, end, M, initLit, initDist) {
   return best;
 }
 
-// Every byte value occurring in the block must have a nonzero literal
-// frequency, or the second parse could not emit it as a literal.
-function ensurePresent(litFreq, data, start, end) {
-  const out = Int32Array.from(litFreq);
+// The set of byte values occurring in data[start, end).
+function bytesSeen(data, start, end) {
   const seen = new Uint8Array(256);
   for (let i = start; i < end; i++) seen[data[i]] = 1;
-  for (let b = 0; b < 256; b++) if (seen[b] && out[b] === 0) out[b] = 1;
-  return out;
+  return seen;
 }
 
-// Every distance symbol the matcher can produce in the block must have a
-// nonzero frequency, or the second parse could not use that match.
-function ensureDistPresent(distFreq, M, start, end) {
-  const out = Int32Array.from(distFreq);
+// The set of distance symbols the matcher can produce in [start, end).
+function distSymbolsSeen(M, start, end) {
   const seen = new Uint8Array(30);
   for (let i = start; i < end; i++) {
     const cnt = M.subCount[i];
@@ -486,7 +612,16 @@ function ensureDistPresent(distFreq, M, start, end) {
       for (let j = o + 1; j < o + cnt * 2; j += 2) seen[DIST_SYM[a[j]]] = 1;
     }
   }
-  for (let s = 0; s < 30; s++) if (seen[s] && out[s] === 0) out[s] = 1;
+  return seen;
+}
+
+// A copy of `freq` with every seen symbol's frequency floored to 1 when it
+// was 0: a symbol the block can emit must have a nonzero frequency, or a
+// later parse could not use it. (ensurePresent for literal frequencies,
+// ensureDistPresent for distance frequencies in the original.)
+function floorSeen(freq, seen) {
+  const out = Int32Array.from(freq);
+  for (let s = 0; s < seen.length; s++) if (seen[s] && out[s] === 0) out[s] = 1;
   return out;
 }
 
